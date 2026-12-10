@@ -1,5 +1,6 @@
 package com.alibaba.otter.canal.client.adapter.es7x.support;
 
+import java.io.IOException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.*;
@@ -23,8 +24,6 @@ import com.alibaba.otter.canal.client.adapter.es.core.config.SchemaItem;
 import com.alibaba.otter.canal.client.adapter.es.core.config.SchemaItem.ColumnItem;
 import com.alibaba.otter.canal.client.adapter.es.core.config.SchemaItem.FieldItem;
 import com.alibaba.otter.canal.client.adapter.es.core.support.ESBulkRequest;
-import com.alibaba.otter.canal.client.adapter.es.core.support.ESBulkRequest.ESBulkResponse;
-import com.alibaba.otter.canal.client.adapter.es.core.support.ESBulkRequest.ESDeleteRequest;
 import com.alibaba.otter.canal.client.adapter.es.core.support.ESBulkRequest.ESIndexRequest;
 import com.alibaba.otter.canal.client.adapter.es.core.support.ESBulkRequest.ESUpdateRequest;
 import com.alibaba.otter.canal.client.adapter.es.core.support.ESSyncUtil;
@@ -33,16 +32,24 @@ import com.alibaba.otter.canal.client.adapter.es7x.support.ESConnection.ESSearch
 import com.alibaba.otter.canal.client.adapter.support.DatasourceConfig;
 import com.alibaba.otter.canal.client.adapter.support.Util;
 
+/**
+ * ES7 文档写入、查询以及 JDBC 字段转换
+ *
+ * @author Codex 2026-12-10
+ */
 public class ES7xTemplate implements ESTemplate {
 
     private static final Logger                               logger         = LoggerFactory
         .getLogger(ESTemplate.class);
 
     private static final int                                  MAX_BATCH_SIZE = 1000;
+    private static final int                                  ID_PAGE_SIZE = 256;
+    private static final String BOOLEAN_TYPE = "boolean";
+
     // es 字段类型本地缓存
     private static ConcurrentMap<String, Map<String, String>> esFieldTypes   = new ConcurrentHashMap<>();
     private ESConnection                                      esConnection;
-    private ESBulkRequest                                     esBulkRequest;
+    private ESConnection.ES7xBulkRequest                      esBulkRequest;
 
     public ES7xTemplate(ESConnection esConnection){
         this.esConnection = esConnection;
@@ -53,14 +60,39 @@ public class ES7xTemplate implements ESTemplate {
         return esBulkRequest;
     }
 
+    @Override
     public void resetBulkRequestBuilder() {
         this.esBulkRequest.resetBulk();
     }
 
+    /**
+     * 打开滚动查询并按完整主键读全目标文档
+     *
+     * @param mapping 目标索引的映射
+     * @param fields ES 中的主键投影字段
+     * @param keys 本批受影响的完整主键
+     * @return 可修改的文档 ID 和路由映射
+     */
+    @Override
+    public Map<String, String> findDocumentIds(ESMapping mapping, List<String> fields, List<List<Object>> keys) {
+        try (DocumentIdScroll scroll = new DocumentIdScroll(esConnection)) {
+            return scroll.read(mapping.getIndex(), fields, keys, ID_PAGE_SIZE);
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot read existing document IDs for " + mapping.getIndex(), e);
+        }
+    }
+
+    /**
+     * 根据映射写入完整文档或更新匹配属性的文档
+     *
+     * @param mapping 文档与索引的映射
+     * @param pkVal 映射的文档 ID 或匹配属性值
+     * @param esFieldData 本次需要写入的 ES 字段
+     */
     @Override
     public void insert(ESMapping mapping, Object pkVal, Map<String, Object> esFieldData) {
         if (mapping.getId() != null) {
-            String parentVal = (String) esFieldData.remove("$parent_routing");
+            String parentVal = (String) esFieldData.remove(ESTemplate.PARENT_ROUTING_FIELD);
             if (mapping.isUpsert()) {
                 ESUpdateRequest updateRequest = esConnection.new ES7xUpdateRequest(mapping.getIndex(), pkVal.toString())
                     .setDoc(esFieldData)
@@ -140,11 +172,22 @@ public class ES7xTemplate implements ESTemplate {
         }
     }
 
+    /**
+     * 删除拥有的文档或清空按属性匹配的字段
+     *
+     * @param mapping 文档与索引的映射
+     * @param pkVal 映射的文档 ID 或匹配属性值
+     * @param esFieldData 本次需要写入的 ES 字段
+     */
     @Override
     public void delete(ESMapping mapping, Object pkVal, Map<String, Object> esFieldData) {
         if (mapping.getId() != null) {
-            ESDeleteRequest esDeleteRequest = this.esConnection.new ES7xDeleteRequest(mapping.getIndex(),
+            ESConnection.ES7xDeleteRequest esDeleteRequest = this.esConnection.new ES7xDeleteRequest(mapping.getIndex(),
                 pkVal.toString());
+            // 父子文档使用命中携带的原路由删除，未设置路由的文档使用默认分片
+            if (esFieldData != null && esFieldData.get(ESTemplate.PARENT_ROUTING_FIELD) != null) {
+                esDeleteRequest.setRouting(esFieldData.get(ESTemplate.PARENT_ROUTING_FIELD).toString());
+            }
             getBulk().add(esDeleteRequest);
             commitBulk();
         } else {
@@ -161,17 +204,28 @@ public class ES7xTemplate implements ESTemplate {
         }
     }
 
+    /**
+     * 提交尚未发送的批量操作并检查响应
+     */
     @Override
     public void commit() {
         if (getBulk().numberOfActions() > 0) {
-            ESBulkResponse response = getBulk().bulk();
-            if (response.hasFailures()) {
-                response.processFailBulkResponse("ES sync commit error ");
-            }
+            // 增量提交按项检查，ETL 仍使用其原有的批量响应入口
+            esBulkRequest.bulk().requireSuccessfulWrites();
             resetBulkRequestBuilder();
         }
     }
 
+    /**
+     * 读取 JDBC 列并转换为目标字段类型
+     *
+     * @param mapping 文档与索引的映射
+     * @param resultSet 已定位到当前行的 JDBC 结果集
+     * @param fieldName SELECT 投影的目标字段名
+     * @param columnName 源列名
+     * @return 转换后的 ES 字段值
+     * @throws SQLException 读取或转换 JDBC 数据失败
+     */
     @Override
     public Object getValFromRS(ESMapping mapping, ResultSet resultSet, String fieldName,
                                String columnName) throws SQLException {
@@ -181,7 +235,7 @@ public class ES7xTemplate implements ESTemplate {
 
         Object value = resultSet.getObject(columnName);
         if (value instanceof Boolean) {
-            if (!"boolean".equals(esType)) {
+            if (!BOOLEAN_TYPE.equals(esType)) {
                 value = resultSet.getByte(columnName);
             }
         }
@@ -262,12 +316,24 @@ public class ES7xTemplate implements ESTemplate {
         return resultIdVal;
     }
 
+    /**
+     * 按目标字段类型转换 binlog 中的列值
+     *
+     * @param mapping 文档与索引的映射
+     * @param dmlData 行事件携带的字段和值
+     * @param fieldName SELECT 投影的目标字段名
+     * @param columnName 源列名
+     * @return 转换后的 ES 字段值
+     */
     @Override
     public Object getValFromData(ESMapping mapping, Map<String, Object> dmlData, String fieldName, String columnName) {
         String esType = getEsType(mapping, fieldName);
         Object value = dmlData.get(columnName);
-        if (value instanceof Byte) {
-            if ("boolean".equals(esType)) {
+        if (value instanceof Boolean && !BOOLEAN_TYPE.equals(esType)) {
+            // 与 JDBC 读取 TINYINT(1) 时的转换一致，精确查询不能混用 true 和 1
+            value = (byte) (Boolean.TRUE.equals(value) ? 1 : 0);
+        } else if (value instanceof Byte) {
+            if (BOOLEAN_TYPE.equals(esType)) {
                 value = ((Byte) value).intValue() != 0;
             }
         }
@@ -346,9 +412,16 @@ public class ES7xTemplate implements ESTemplate {
         }
     }
 
+    /**
+     * 按文档标识将字段更新加入批量请求
+     *
+     * @param mapping 文档与索引的映射
+     * @param pkVal 映射的文档 ID 或匹配属性值
+     * @param esFieldData 本次需要写入的 ES 字段
+     */
     private void append4Update(ESMapping mapping, Object pkVal, Map<String, Object> esFieldData) {
         if (mapping.getId() != null) {
-            String parentVal = (String) esFieldData.remove("$parent_routing");
+            String parentVal = (String) esFieldData.remove(ESTemplate.PARENT_ROUTING_FIELD);
             if (mapping.isUpsert()) {
                 ESUpdateRequest esUpdateRequest = this.esConnection.new ES7xUpdateRequest(mapping.getIndex(),
                     pkVal.toString()).setDoc(esFieldData).setDocAsUpsert(true);
@@ -415,6 +488,14 @@ public class ES7xTemplate implements ESTemplate {
         }
     }
 
+    /**
+     * 从当前结果行提取父子文档的关系和路由
+     *
+     * @param mapping 文档与索引的映射
+     * @param schemaItem 解析后的查询结构
+     * @param resultSet 已定位到当前行的 JDBC 结果集
+     * @param esFieldData 本次需要写入的 ES 字段
+     */
     private void putRelationDataFromRS(ESMapping mapping, SchemaItem schemaItem, ResultSet resultSet,
                                        Map<String, Object> esFieldData) {
         // 添加父子文档关联信息
@@ -435,7 +516,7 @@ public class ES7xTemplate implements ESTemplate {
                     }
                     if (parentVal != null) {
                         relations.put("parent", parentVal.toString());
-                        esFieldData.put("$parent_routing", parentVal.toString());
+                        esFieldData.put(ESTemplate.PARENT_ROUTING_FIELD, parentVal.toString());
 
                     }
                 }
@@ -444,6 +525,14 @@ public class ES7xTemplate implements ESTemplate {
         }
     }
 
+    /**
+     * 从行事件提取父子文档的关系和路由
+     *
+     * @param mapping 文档与索引的映射
+     * @param schemaItem 解析后的查询结构
+     * @param dmlData 行事件携带的字段和值
+     * @param esFieldData 本次需要写入的 ES 字段
+     */
     private void putRelationData(ESMapping mapping, SchemaItem schemaItem, Map<String, Object> dmlData,
                                  Map<String, Object> esFieldData) {
         // 添加父子文档关联信息
@@ -457,7 +546,7 @@ public class ES7xTemplate implements ESTemplate {
                     Object parentVal = getValFromData(mapping, dmlData, parentFieldItem.getFieldName(), columnName);
                     if (parentVal != null) {
                         relations.put("parent", parentVal.toString());
-                        esFieldData.put("$parent_routing", parentVal.toString());
+                        esFieldData.put(ESTemplate.PARENT_ROUTING_FIELD, parentVal.toString());
 
                     }
                 }

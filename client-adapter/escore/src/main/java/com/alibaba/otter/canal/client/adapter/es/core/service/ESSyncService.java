@@ -31,15 +31,38 @@ import com.alibaba.otter.canal.client.adapter.support.Util;
  */
 public class ESSyncService {
 
-    private static Logger logger = LoggerFactory.getLogger(ESSyncService.class);
+    private static final Logger logger = LoggerFactory.getLogger(ESSyncService.class);
 
-    private ESTemplate    esTemplate;
+    private static final String INSERT = "INSERT";
+    private static final String UPDATE = "UPDATE";
+    private static final String DELETE = "DELETE";
+
+    private final ESTemplate esTemplate;
 
     public ESSyncService(ESTemplate esTemplate){
         this.esTemplate = esTemplate;
     }
 
+    /**
+     * 将单个行事件作为独立批次同步到所有订阅映射
+     *
+     * @param esSyncConfigs 订阅当前物理表的映射
+     * @param dml 当前行事件
+     */
     public void sync(Collection<ESSyncConfig> esSyncConfigs, Dml dml) {
+        Map<ESSyncConfig, IncrementalSyncBatch> batches = new LinkedHashMap<>();
+        sync(esSyncConfigs, dml, batches);
+        commit(batches);
+    }
+
+    /**
+     * 分派行事件并保留整个消费批次的主键集合
+     *
+     * @param esSyncConfigs 订阅当前物理表的映射
+     * @param dml 当前行事件
+     * @param batches 本批次各映射收集的变更
+     */
+    public void sync(Collection<ESSyncConfig> esSyncConfigs, Dml dml, Map<ESSyncConfig, IncrementalSyncBatch> batches) {
         long begin = System.currentTimeMillis();
         if (esSyncConfigs != null) {
             if (logger.isTraceEnabled()) {
@@ -57,7 +80,7 @@ public class ESSyncService {
                         config.getEsMapping().getIndex(),
                         dml.getDestination());
                 }
-                this.sync(config, dml);
+                sync(config, dml, batches);
                 if (logger.isTraceEnabled()) {
                     logger.trace("Sync completed: {}, destination: {}",
                         config.getEsMapping().getIndex(),
@@ -81,7 +104,24 @@ public class ESSyncService {
         }
     }
 
+    /**
+     * 独立同步一个映射的单个行事件
+     *
+     * @param config 目标映射
+     * @param dml 当前行事件
+     */
     public void sync(ESSyncConfig config, Dml dml) {
+        sync(Collections.singletonList(config), dml);
+    }
+
+    /**
+     * 根据行事件类型选择新增、修改或删除处理
+     *
+     * @param config 目标映射
+     * @param dml 当前行事件
+     * @param batches 本批次各映射收集的变更
+     */
+    private void sync(ESSyncConfig config, Dml dml, Map<ESSyncConfig, IncrementalSyncBatch> batches) {
         try {
             // 如果是按时间戳定时更新则返回
             if (config.getEsMapping().isSyncByTimestamp()) {
@@ -91,12 +131,12 @@ public class ESSyncService {
             long begin = System.currentTimeMillis();
 
             String type = dml.getType();
-            if (type != null && type.equalsIgnoreCase("INSERT")) {
-                insert(config, dml);
-            } else if (type != null && type.equalsIgnoreCase("UPDATE")) {
-                update(config, dml);
-            } else if (type != null && type.equalsIgnoreCase("DELETE")) {
-                delete(config, dml);
+            if (INSERT.equalsIgnoreCase(type)) {
+                insert(config, dml, batches);
+            } else if (UPDATE.equalsIgnoreCase(type)) {
+                update(config, dml, batches);
+            } else if (DELETE.equalsIgnoreCase(type)) {
+                delete(config, dml, batches);
             } else {
                 return;
             }
@@ -107,9 +147,9 @@ public class ESSyncService {
                     dml.getDestination(),
                     config.getEsMapping().getIndex());
             }
-        } catch (Throwable e) {
-            logger.error("sync error, es index: {}, DML : {}", config.getEsMapping().getIndex(), dml);
-            throw new RuntimeException(e);
+        } catch (RuntimeException e) {
+            logger.error("Cannot sync index {}, table {}", config.getEsMapping().getIndex(), dml.getTable(), e);
+            throw e;
         }
     }
 
@@ -118,10 +158,16 @@ public class ESSyncService {
      *
      * @param config es配置
      * @param dml dml数据
+     * @param batches 本次消费内各映射的变更集合
      */
-    private void insert(ESSyncConfig config, Dml dml) {
+    private void insert(ESSyncConfig config, Dml dml, Map<ESSyncConfig, IncrementalSyncBatch> batches) {
         List<Map<String, Object>> dataList = dml.getData();
         if (dataList == null || dataList.isEmpty()) {
+            return;
+        }
+        if (config.getEsMapping().getId() != null) {
+            // 插入后镜像决定哪些主记录需要重算
+            batches.computeIfAbsent(config, IncrementalSyncBatch::new).collect(dml, null);
             return;
         }
         SchemaItem schemaItem = config.getEsMapping().getSchemaItem();
@@ -188,17 +234,26 @@ public class ESSyncService {
      *
      * @param config es配置
      * @param dml dml数据
+     * @param batches 本次消费内各映射的变更集合
      */
-    private void update(ESSyncConfig config, Dml dml) {
+    private void update(ESSyncConfig config, Dml dml, Map<ESSyncConfig, IncrementalSyncBatch> batches) {
         List<Map<String, Object>> dataList = dml.getData();
         List<Map<String, Object>> oldList = dml.getOld();
-        if (dataList == null || dataList.isEmpty() || oldList == null || oldList.isEmpty()) {
+        if (dataList == null || dataList.isEmpty()) {
+            return;
+        }
+        if (oldList == null || oldList.size() != dataList.size()) {
+            throw new IllegalArgumentException("UPDATE requires a before image for each row of " + dml.getTable());
+        }
+        if (config.getEsMapping().getId() != null) {
+            // 前后镜像都可能指向主记录，跨映射处理时不改写原始事件
+            batches.computeIfAbsent(config, IncrementalSyncBatch::new).collect(dml, oldList);
             return;
         }
         SchemaItem schemaItem = config.getEsMapping().getSchemaItem();
         int i = 0;
         for (Map<String, Object> data : dataList) {
-            Map<String, Object> old = oldList.get(i);
+            Map<String, Object> old = oldList.get(i++);
             if (data == null || data.isEmpty() || old == null || old.isEmpty()) {
                 continue;
             }
@@ -209,60 +264,8 @@ public class ESSyncService {
             } else {
                 // ------主表 查询sql来更新------
                 if (schemaItem.getMainTable().getTableName().equalsIgnoreCase(dml.getTable())) {
-                    ESMapping mapping = config.getEsMapping();
-                    String idFieldName = mapping.getId() == null ? mapping.getPk() : mapping.getId();
-                    FieldItem idFieldItem = schemaItem.getSelectFields().get(idFieldName);
-
-                    boolean idFieldSimple = true;
-                    if (idFieldItem.isMethod() || idFieldItem.isBinaryOp()) {
-                        idFieldSimple = false;
-                    }
-
-                    boolean allUpdateFieldSimple = true;
-                    out: for (FieldItem fieldItem : schemaItem.getSelectFields().values()) {
-                        for (ColumnItem columnItem : fieldItem.getColumnItems()) {
-                            if (old.containsKey(columnItem.getColumnName())) {
-                                if (fieldItem.isMethod() || fieldItem.isBinaryOp()) {
-                                    allUpdateFieldSimple = false;
-                                    break out;
-                                }
-                            }
-                        }
-                    }
-
-                    // 不支持主键更新!!
-
-                    // 判断是否有外键更新
-                    boolean fkChanged = false;
-                    for (TableItem tableItem : schemaItem.getAliasTableItems().values()) {
-                        if (tableItem.isMain()) {
-                            continue;
-                        }
-                        boolean changed = false;
-                        for (List<FieldItem> fieldItems : tableItem.getRelationTableFields().values()) {
-                            for (FieldItem fieldItem : fieldItems) {
-                                if (old.containsKey(fieldItem.getColumn().getColumnName())) {
-                                    fkChanged = true;
-                                    changed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        // 如果外键有修改,则更新所对应该表的所有查询条件数据
-                        if (changed) {
-                            for (FieldItem fieldItem : tableItem.getRelationSelectFieldItems()) {
-                                fieldItem.getColumnItems()
-                                    .forEach(columnItem -> old.put(columnItem.getColumnName(), null));
-                            }
-                        }
-                    }
-
-                    // 判断主键和所更新的字段是否全为简单字段
-                    if (idFieldSimple && allUpdateFieldSimple && !fkChanged) {
-                        singleTableSimpleFiledUpdate(config, schemaItem.getMainTable().getAlias(), dml, data, old);
-                    } else {
-                        mainTableUpdate(config, dml, data, old);
-                    }
+                    old = new LinkedHashMap<>(old);
+                    updateMainByAttribute(config, dml, data, old);
                 }
 
                 // 从表的操作
@@ -310,7 +313,45 @@ public class ESSyncService {
                 }
             }
 
-            i++;
+        }
+    }
+
+    /**
+     * 对仅配置 pk 的映射更新主表拥有的字段，保留索引中其他映射的字段
+     *
+     * @param config 按属性定位已有文档的映射
+     * @param dml 主表更新事件
+     * @param data 完整后镜像
+     * @param old 当前映射专用的变更列副本
+     */
+    private void updateMainByAttribute(ESSyncConfig config, Dml dml, Map<String, Object> data, Map<String, Object> old) {
+        ESMapping mapping = config.getEsMapping();
+        SchemaItem schema = mapping.getSchemaItem();
+        FieldItem key = schema.getSelectFields().get(mapping.getPk());
+        boolean query = key.isMethod() || key.isBinaryOp();
+        // 表达式输入发生变化时，需要由数据库重新计算投影
+        for (FieldItem field : schema.getSelectFields().values()) {
+            if (!field.isMethod() && !field.isBinaryOp()) {
+                continue;
+            }
+            if (field.getColumnItems().stream().anyMatch(column -> old.containsKey(column.getColumnName()))) {
+                query = true;
+                break;
+            }
+        }
+        // 从表连接需要重算时，将该表全部投影加入本映射的更新范围
+        for (TableItem table : schema.getAliasTableItems().values()) {
+            if (!table.isMain() && table.getRelationTableFields().values().stream().flatMap(Collection::stream)
+                .anyMatch(field -> old.containsKey(field.getColumn().getColumnName()))) {
+                query = true;
+                table.getRelationSelectFieldItems().forEach(field -> field.getColumnItems()
+                    .forEach(column -> old.put(column.getColumnName(), null)));
+            }
+        }
+        if (query) {
+            mainTableUpdate(config, dml, data, old);
+        } else {
+            singleTableSimpleFiledUpdate(config, schema.getMainTable().getAlias(), dml, data, old);
         }
     }
 
@@ -319,10 +360,16 @@ public class ESSyncService {
      *
      * @param config es配置
      * @param dml dml数据
+     * @param batches 本次消费内各映射的变更集合
      */
-    private void delete(ESSyncConfig config, Dml dml) {
+    private void delete(ESSyncConfig config, Dml dml, Map<ESSyncConfig, IncrementalSyncBatch> batches) {
         List<Map<String, Object>> dataList = dml.getData();
         if (dataList == null || dataList.isEmpty()) {
+            return;
+        }
+        if (config.getEsMapping().getId() != null) {
+            // 删除事件自带前镜像，拼接 ID 由 ES 按主表键找齐
+            batches.computeIfAbsent(config, IncrementalSyncBatch::new).collect(dml, null);
             return;
         }
         SchemaItem schemaItem = config.getEsMapping().getSchemaItem();
@@ -336,48 +383,24 @@ public class ESSyncService {
 
             // ------是主表------
             if (schemaItem.getMainTable().getTableName().equalsIgnoreCase(dml.getTable())) {
-                if (mapping.getId() != null) {
-                    FieldItem idFieldItem = schemaItem.getIdFieldItem(mapping);
-                    // 主键为简单字段
-                    if (!idFieldItem.isMethod() && !idFieldItem.isBinaryOp()) {
-                        Object idVal = esTemplate.getValFromData(mapping,
-                            data,
-                            idFieldItem.getFieldName(),
-                            idFieldItem.getColumn().getColumnName());
+                FieldItem pkFieldItem = schemaItem.getIdFieldItem(mapping);
+                if (!pkFieldItem.isMethod() && !pkFieldItem.isBinaryOp()) {
+                    Map<String, Object> esFieldData = new LinkedHashMap<>();
+                    Object pkVal = esTemplate.getESDataFromDmlData(mapping, data, esFieldData);
 
-                        if (logger.isTraceEnabled()) {
-                            logger.trace("Main table delete es index, destination:{}, table: {}, index: {}, id: {}",
-                                config.getDestination(),
-                                dml.getTable(),
-                                mapping.getIndex(),
-                                idVal);
-                        }
-                        esTemplate.delete(mapping, idVal, null);
-                    } else {
-                        // ------主键带函数, 查询sql获取主键删除------
-                        // FIXME 删除时反查sql为空记录, 无法获获取 id field 值
-                        mainTableDelete(config, dml, data);
+                    if (logger.isTraceEnabled()) {
+                        logger.trace("Main table delete es index, destination:{}, table: {}, index: {}, pk: {}",
+                            config.getDestination(),
+                            dml.getTable(),
+                            mapping.getIndex(),
+                            pkVal);
                     }
+                    esFieldData.remove(pkFieldItem.getFieldName());
+                    esFieldData.keySet().forEach(key -> esFieldData.put(key, null));
+                    esTemplate.delete(mapping, pkVal, esFieldData);
                 } else {
-                    FieldItem pkFieldItem = schemaItem.getIdFieldItem(mapping);
-                    if (!pkFieldItem.isMethod() && !pkFieldItem.isBinaryOp()) {
-                        Map<String, Object> esFieldData = new LinkedHashMap<>();
-                        Object pkVal = esTemplate.getESDataFromDmlData(mapping, data, esFieldData);
-
-                        if (logger.isTraceEnabled()) {
-                            logger.trace("Main table delete es index, destination:{}, table: {}, index: {}, pk: {}",
-                                config.getDestination(),
-                                dml.getTable(),
-                                mapping.getIndex(),
-                                pkVal);
-                        }
-                        esFieldData.remove(pkFieldItem.getFieldName());
-                        esFieldData.keySet().forEach(key -> esFieldData.put(key, null));
-                        esTemplate.delete(mapping, pkVal, esFieldData);
-                    } else {
-                        // ------主键带函数, 查询sql获取主键删除------
-                        mainTableDelete(config, dml, data);
-                    }
+                    // ------主键带函数, 查询sql获取主键删除------
+                    mainTableDelete(config, dml, data);
                 }
 
             }
@@ -532,12 +555,13 @@ public class ESSyncService {
     }
 
     /**
-     * 关联表主表简单字段operation
+     * 按连接字段定位并更新由属性映射管理的文档字段
      *
-     * @param config es配置
-     * @param dml dml信息
-     * @param data 单行dml数据
-     * @param tableItem 当前表配置
+     * @param config 当前同步映射配置
+     * @param dml 当前行事件
+     * @param data 当前变更行携带的数据
+     * @param tableItem 当前处理的表别名及连接关系
+     * @param esFieldData 本次需要写入的 ES 字段
      */
     private void joinTableSimpleFieldOperation(ESSyncConfig config, Dml dml, Map<String, Object> data,
                                                TableItem tableItem, Map<String, Object> esFieldData) {
@@ -552,12 +576,7 @@ public class ESSyncService {
                         fieldItem.getFieldName(),
                         entry.getKey().getColumn().getColumnName());
 
-                    String fieldName = fieldItem.getFieldName();
-                    // 判断是否是主键
-                    if (fieldName.equals(mapping.getId())) {
-                        fieldName = "_id";
-                    }
-                    paramsTmp.put(fieldName, value);
+                    paramsTmp.put(fieldItem.getFieldName(), value);
                 }
             }
         }
@@ -659,12 +678,7 @@ public class ESSyncService {
                                     rs,
                                     fieldItem.getFieldName(),
                                     entry.getKey().getColumn().getColumnName());
-                                String fieldName = fieldItem.getFieldName();
-                                // 判断是否是主键
-                                if (fieldName.equals(mapping.getId())) {
-                                    fieldName = "_id";
-                                }
-                                paramsTmp.put(fieldName, value);
+                                paramsTmp.put(fieldItem.getFieldName(), value);
                             }
                         }
                     }
@@ -685,12 +699,13 @@ public class ESSyncService {
     }
 
     /**
-     * 关联(子查询), 主表复杂字段operation, 全sql执行
+     * 根据完整映射查询更新按属性匹配的文档字段
      *
-     * @param config es配置
-     * @param dml dml信息
-     * @param data 单行dml数据
-     * @param tableItem 当前表配置
+     * @param config 当前同步映射配置
+     * @param dml 当前行事件
+     * @param data 当前变更行携带的数据
+     * @param old 更新之前发生变化的列值
+     * @param tableItem 当前处理的表别名及连接关系
      */
     private void wholeSqlOperation(ESSyncConfig config, Dml dml, Map<String, Object> data, Map<String, Object> old,
                                    TableItem tableItem) {
@@ -773,12 +788,7 @@ public class ESSyncService {
                         for (FieldItem fieldItem : entry.getValue()) {
                             Object value = esTemplate
                                 .getValFromRS(mapping, rs, fieldItem.getFieldName(), fieldItem.getFieldName());
-                            String fieldName = fieldItem.getFieldName();
-                            // 判断是否是主键
-                            if (fieldName.equals(mapping.getId())) {
-                                fieldName = "_id";
-                            }
-                            paramsTmp.put(fieldName, value);
+                            paramsTmp.put(fieldItem.getFieldName(), value);
                         }
                     }
 
@@ -871,5 +881,23 @@ public class ESSyncService {
      */
     public void commit() {
         esTemplate.commit();
+    }
+
+    /**
+     * 对本批次各映射统一重算，完成 ES 提交后才返回给消费框架
+     *
+     * @param batches 本次调用收集的映射和变更
+     */
+    public void commit(Map<ESSyncConfig, IncrementalSyncBatch> batches) {
+        try {
+            for (IncrementalSyncBatch batch : batches.values()) {
+                batch.execute(esTemplate);
+            }
+            commit();
+        } catch (RuntimeException e) {
+            // 构造请求或提交中断时均丢弃尚未确认的请求，下次根据当前 SQL 和 ES 状态重新对账
+            esTemplate.resetBulkRequestBuilder();
+            throw e;
+        }
     }
 }

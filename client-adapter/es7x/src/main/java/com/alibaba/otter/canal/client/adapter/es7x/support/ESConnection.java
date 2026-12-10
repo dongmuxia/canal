@@ -191,6 +191,9 @@ public class ESConnection {
                               TRANSPORT, REST
     }
 
+    /**
+     * 包含逐项状态的 ES7 批量响应
+     */
     public static class ES7xBulkResponse implements ESBulkRequest.ESBulkResponse {
 
         private BulkResponse bulkResponse;
@@ -204,17 +207,39 @@ public class ESConnection {
             return bulkResponse.hasFailures();
         }
 
+        /**
+         * 逐项检查批量响应并上报首个失败原因
+         *
+         * @param errorMsg 失败信息的操作上下文
+         */
         @Override
         public void processFailBulkResponse(String errorMsg) {
-            for (BulkItemResponse itemResponse : bulkResponse.getItems()) {
-                if (!itemResponse.isFailed()) {
+            checkItems(errorMsg, true);
+        }
+
+        /**
+         * 检查增量写入的每项结果，只有正常的重复删除允许文档不存在
+         */
+        public void requireSuccessfulWrites() {
+            checkItems("ES sync commit error ", false);
+        }
+
+        /**
+         * 检查 ES 逐项状态，保留全量 ETL 已有的缺失目标处理方式
+         *
+         * @param errorMsg 本次操作的错误上下文
+         * @param etl 是否使用全量 ETL 原有的 404 日志策略
+         */
+        private void checkItems(String errorMsg, boolean etl) {
+            for (BulkItemResponse item : bulkResponse.getItems()) {
+                if (!item.isFailed()) {
                     continue;
                 }
-
-                if (itemResponse.getFailure().getStatus() == RestStatus.NOT_FOUND) {
-                    logger.error(itemResponse.getFailureMessage());
+                // 正常重复删除不会标记为失败，增量请求在此遇到的 404 必须上报
+                if (etl && item.getFailure().getStatus() == RestStatus.NOT_FOUND) {
+                    logger.error(item.getFailureMessage());
                 } else {
-                    throw new RuntimeException(errorMsg + itemResponse.getFailureMessage());
+                    throw new IllegalStateException(errorMsg + item.getFailureMessage(), item.getFailure().getCause());
                 }
             }
         }
@@ -332,6 +357,9 @@ public class ESConnection {
         }
     }
 
+    /**
+     * ES7 文档删除请求
+     */
     public class ES7xDeleteRequest implements ESBulkRequest.ESDeleteRequest {
 
         private DeleteRequestBuilder deleteRequestBuilder;
@@ -345,6 +373,19 @@ public class ESConnection {
                 deleteRequestBuilder.setId(id);
             } else {
                 deleteRequest = new DeleteRequest(index, id);
+            }
+        }
+
+        /**
+         * 使用搜索命中记录的原路由定位待删除文档
+         *
+         * @param routing 文档所在分片使用的路由值
+         */
+        public void setRouting(String routing) {
+            if (mode == ESClientMode.TRANSPORT) {
+                deleteRequestBuilder.setRouting(routing);
+            } else {
+                deleteRequest.routing(routing);
             }
         }
 
@@ -430,6 +471,9 @@ public class ESConnection {
         }
     }
 
+    /**
+     * ES7 批量写入请求
+     */
     public class ES7xBulkRequest implements ESBulkRequest {
 
         private BulkRequestBuilder bulkRequestBuilder;
@@ -490,7 +534,12 @@ public class ESConnection {
             }
         }
 
-        public ESBulkResponse bulk() {
+        /**
+         * 同步执行当前批次
+         *
+         * @return 包含逐项执行状态的 ES 响应
+         */
+        public ES7xBulkResponse bulk() {
             if (mode == ESClientMode.TRANSPORT) {
                 BulkResponse responses = bulkRequestBuilder.execute().actionGet();
                 return new ES7xBulkResponse(responses);

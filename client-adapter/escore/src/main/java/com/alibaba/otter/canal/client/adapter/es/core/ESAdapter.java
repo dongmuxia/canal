@@ -1,6 +1,7 @@
 package com.alibaba.otter.canal.client.adapter.es.core;
 
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
@@ -13,10 +14,12 @@ import com.alibaba.druid.pool.DruidDataSource;
 import com.alibaba.otter.canal.client.adapter.OuterAdapter;
 import com.alibaba.otter.canal.client.adapter.es.core.config.ESSyncConfig;
 import com.alibaba.otter.canal.client.adapter.es.core.config.ESSyncConfigLoader;
+import com.alibaba.otter.canal.client.adapter.es.core.config.IncrementalMapping;
 import com.alibaba.otter.canal.client.adapter.es.core.config.SchemaItem;
 import com.alibaba.otter.canal.client.adapter.es.core.config.SqlParser;
 import com.alibaba.otter.canal.client.adapter.es.core.monitor.ESConfigMonitor;
 import com.alibaba.otter.canal.client.adapter.es.core.service.ESSyncService;
+import com.alibaba.otter.canal.client.adapter.es.core.service.IncrementalSyncBatch;
 import com.alibaba.otter.canal.client.adapter.es.core.support.ESTemplate;
 import com.alibaba.otter.canal.client.adapter.support.*;
 
@@ -73,21 +76,33 @@ public abstract class ESAdapter implements OuterAdapter {
         }
     }
 
+    /**
+     * 在当前消费批次内收集所有行事件，再按映射统一对账
+     *
+     * @param dmls 按消费顺序排列的行事件
+     */
     @Override
     public void sync(List<Dml> dmls) {
         if (dmls == null || dmls.isEmpty()) {
             return;
         }
+        // 批次状态局部持有，异常或重放时不会复用上一次的主键集合
+        Map<ESSyncConfig, IncrementalSyncBatch> batches = new LinkedHashMap<>();
         for (Dml dml : dmls) {
             if (!dml.getIsDdl()) {
-                sync(dml);
+                sync(dml, batches);
             }
         }
-        esSyncService.commit(); // 批次统一提交
-
+        esSyncService.commit(batches);
     }
 
-    private void sync(Dml dml) {
+    /**
+     * 将当前事件分派到订阅该物理表的映射
+     *
+     * @param dml 当前行事件
+     * @param batches 当前消费批次内各映射的变更集合
+     */
+    private void sync(Dml dml, Map<ESSyncConfig, IncrementalSyncBatch> batches) {
         String database = dml.getDatabase();
         String table = dml.getTable();
         Map<String, ESSyncConfig> configMap;
@@ -101,7 +116,7 @@ public abstract class ESAdapter implements OuterAdapter {
         }
 
         if (configMap != null && !configMap.values().isEmpty()) {
-            esSyncService.sync(configMap.values(), dml);
+            esSyncService.sync(configMap.values(), dml, batches);
         }
     }
 
@@ -127,6 +142,12 @@ public abstract class ESAdapter implements OuterAdapter {
         return null;
     }
 
+    /**
+     * 解析映射并按每个物理表注册订阅
+     *
+     * @param configName 映射配置名称
+     * @param config 当前同步映射配置
+     */
     private void addSyncConfigToCache(String configName, ESSyncConfig config) {
         Properties envProperties = this.envProperties;
         SchemaItem schemaItem = SqlParser.parse(config.getEsMapping().getSql());
@@ -135,6 +156,10 @@ public abstract class ESAdapter implements OuterAdapter {
         DruidDataSource dataSource = DatasourceConfig.DATA_SOURCES.get(config.getDataSourceKey());
         if (dataSource == null || dataSource.getUrl() == null) {
             throw new RuntimeException("No data source found: " + config.getDataSourceKey());
+        }
+        // 仅拥有文档的增量映射需要主表主键，定时任务和按属性更新不使用该元数据
+        if (config.getEsMapping().getId() != null && !config.getEsMapping().isSyncByTimestamp()) {
+            schemaItem.setIncrementalMapping(new IncrementalMapping(config.getEsMapping(), dataSource));
         }
         Pattern pattern = Pattern.compile(".*:(.*)://.*/(.*)\\?.*$");
         Matcher matcher = pattern.matcher(dataSource.getUrl());

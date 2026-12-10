@@ -154,12 +154,12 @@ public class SqlParser {
     }
 
     /**
-     * 解析表
+     * 按连接顺序解析表别名并记录右表之前的反查路径
      *
-     * @param schemaItem 视图对象
-     * @param sqlTableSource sqlTableSource
-     * @param tableItems 表对象列表
-     * @param tableItemTmp 表对象(临时)
+     * @param schemaItem 当前映射的查询结构
+     * @param sqlTableSource 当前 FROM 节点，可以是物理表、连接或子查询
+     * @param tableItems 按 FROM 顺序收集的表别名
+     * @param tableItemTmp 已由外层 JOIN 建立的右表信息，主表节点传入 null
      */
     private static void visitSelectTable(SchemaItem schemaItem, SQLTableSource sqlTableSource,
                                          List<TableItem> tableItems, TableItem tableItemTmp) {
@@ -187,6 +187,8 @@ public class SqlParser {
             visitSelectTable(schemaItem, leftTableSource, tableItems, null);
             SQLTableSource rightTableSource = sqlJoinTableSource.getRight();
             TableItem rightTableItem = new TableItem(schemaItem);
+            // 保留右表之前的连接链，删除右表行后仍可沿左侧列反查主表
+            rightTableItem.setJoinLeftSql(SQLUtils.toMySqlString(leftTableSource));
             // 解析on条件字段
             visitOnCondition(sqlJoinTableSource.getCondition(), rightTableItem);
             visitSelectTable(schemaItem, rightTableSource, tableItems, rightTableItem);

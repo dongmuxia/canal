@@ -17,6 +17,25 @@ public class SchemaItem {
     private Map<String, TableItem>                aliasTableItems = new LinkedHashMap<>(); // 别名对应表名
     private Map<String, FieldItem>                selectFields    = new LinkedHashMap<>(); // 查询字段
     private String                                sql;
+    private IncrementalMapping                    incrementalMapping;
+
+    /**
+     * 获取当前映射的主表键和连接定位信息
+     *
+     * @return 随映射重新加载而更新的增量元数据
+     */
+    public IncrementalMapping getIncrementalMapping() {
+        return incrementalMapping;
+    }
+
+    /**
+     * 保存从本映射数据源读取的增量元数据
+     *
+     * @param incrementalMapping 当前映射的增量元数据
+     */
+    public void setIncrementalMapping(IncrementalMapping incrementalMapping) {
+        this.incrementalMapping = incrementalMapping;
+    }
 
     private volatile Map<String, List<TableItem>> tableItemAliases;
     private volatile Map<String, List<FieldItem>> columnFields;
@@ -143,6 +162,9 @@ public class SchemaItem {
         }
     }
 
+    /**
+     * 映射查询中一个表别名的列和连接关系
+     */
     public static class TableItem {
 
         private SchemaItem                               schemaItem;
@@ -151,6 +173,25 @@ public class SchemaItem {
         private String                                   tableName;
         private String                                   alias;
         private String                                   subQuerySql;
+        private String                                   joinLeftSql;
+
+        /**
+         * 获取本别名左侧的完整 FROM 表达式
+         *
+         * @return 不含当前右表的上游连接链
+         */
+        public String getJoinLeftSql() {
+            return joinLeftSql;
+        }
+
+        /**
+         * 记录本别名之前已经解析的各个连接
+         *
+         * @param joinLeftSql 原查询的左侧表表达式
+         */
+        public void setJoinLeftSql(String joinLeftSql) {
+            this.joinLeftSql = joinLeftSql;
+        }
         private List<FieldItem>                          subQueryFields = new ArrayList<>();
         private List<RelationFieldsPair>                 relationFields = new ArrayList<>();
 
