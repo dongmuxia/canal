@@ -206,16 +206,41 @@ public class IncrementalSyncBatchTest {
     }
 
     /**
-     * 在写入前拒绝同一 ID 的冲突内容
+     * 验证同一直接 ID 采用升序结果中的最后一行，并在该行删除后写入剩余行
      *
-     * @throws SQLException 创建冲突记录失败
+     * @throws SQLException 创建映射或修改关联行失败
      */
     @Test
-    public void shouldRejectConflictingDocumentIds() throws SQLException {
-        config = mapping(MAPPING_SQL.replace("CONCAT(m.id, '_', c.code)", "CONCAT(m.id, '_same')"));
-        expectFailure(change("orders", "INSERT", row("id", 1), null));
-        Assert.assertFalse(index.documents.containsKey("1_same"));
-        Assert.assertTrue(index.documents.containsKey("1_A"));
+    public void shouldUseLastRowForDirectId() throws SQLException {
+        config = mapping("SELECT m.id AS docid, c.id AS code_id, c.code FROM orders m"
+            + " LEFT JOIN codes c ON c.owner_id=m.id ORDER BY c.id ASC");
+        index.documents.clear();
+        sync(change("orders", "INSERT", row("id", 1), null));
+        Assert.assertEquals(row("code_id", 11, "code", "B"), index.documents.get("1"));
+
+        // 普通字段为 NULL 时，该行仍提供完整的文档内容
+        sql("UPDATE codes SET code=NULL WHERE id=11");
+        sync(change("codes", "UPDATE", row("owner_id", 1), row("code", "B")));
+        Assert.assertEquals(row("code_id", 11, "code", null), index.documents.get("1"));
+
+        sql("DELETE FROM codes WHERE id=11");
+        sync(change("codes", "DELETE", row("owner_id", 1), null));
+        Assert.assertEquals(row("code_id", 10, "code", "A"), index.documents.get("1"));
+    }
+
+    /**
+     * 验证同一拼接 ID 采用降序结果中的最后一行，并按主键清理已失效的文档
+     *
+     * @throws SQLException 创建映射失败
+     */
+    @Test
+    public void shouldUseLastRowForDerivedId() throws SQLException {
+        config = mapping(MAPPING_SQL.replace("CONCAT(m.id, '_', c.code)", "CONCAT(m.id, '_same')")
+            + " ORDER BY c.id DESC");
+        sync(change("orders", "INSERT", row("id", 1), null));
+        Assert.assertEquals(row("owner_key", 1, "owner_id", 1, "code", "A"), index.documents.get("1_same"));
+        Assert.assertEquals(2, index.documents.size());
+        Assert.assertTrue(index.documents.containsKey("2_X"));
     }
 
     /**

@@ -258,7 +258,7 @@ public final class IncrementalSyncBatch {
      * @param connection 映射数据库连接
      * @param template 现有的 ES 类型转换接口
      * @param keys 需要重算的主键元组
-     * @return 全部非 SQL NULL 文档 ID 及其完整映射字段
+     * @return 每个非 SQL NULL 文档 ID 在结果集中最后一行的完整映射字段
      * @throws SQLException 读取或转换结果行失败
      */
     private Map<String, Map<String, Object>> readDocuments(Connection connection, ESTemplate template,
@@ -276,10 +276,8 @@ public final class IncrementalSyncBatch {
                     }
                     Map<String, Object> fields = new LinkedHashMap<>();
                     String id = template.getESDataFromRS(mapping, rows, fields).toString();
-                    Map<String, Object> previous = documents.putIfAbsent(id, fields);
-                    if (previous != null && !previous.equals(fields)) {
-                        throw new IllegalStateException("Conflicting rows for document " + mapping.getIndex() + "/" + id);
-                    }
+                    // 同一 ID 的后行覆盖前行，每个文档只提交一次写入
+                    documents.put(id, fields);
                 }
             }
         }
