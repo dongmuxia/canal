@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.action.admin.indices.refresh.RefreshRequest;
 import org.elasticsearch.action.admin.indices.refresh.RefreshResponse;
 import org.elasticsearch.action.search.ClearScrollRequest;
@@ -75,25 +76,41 @@ final class DocumentIdScroll implements AutoCloseable {
         SearchRequest request = new SearchRequest(index).source(source).scroll(KEEP_ALIVE).allowPartialSearchResults(false);
         SearchResponse page = transport() ? connection.getTransportClient().search(request).actionGet()
             : connection.getRestHighLevelClient().search(request, RequestOptions.DEFAULT);
-        long total = page.getHits().getTotalHits().value;
+        TotalHits total = null;
         Map<String, String> result = new LinkedHashMap<>();
         while (true) {
-            scrollId = page.getScrollId();
-            if (page.isTimedOut() || page.getFailedShards() != 0 || Boolean.TRUE.equals(page.isTerminatedEarly())) {
-                throw new IllegalStateException("Incomplete document ID page for " + index);
+            // 保留服务端最近返回的游标，以便后续响应缺少游标时仍能释放搜索上下文
+            String pageScrollId = page.getScrollId();
+            if (pageScrollId != null) {
+                scrollId = pageScrollId;
+            }
+            if (page.isTimedOut() || page.getFailedShards() != 0) {
+                throw new IllegalStateException("Incomplete document ID page for " + index + ", timedOut="
+                    + page.isTimedOut() + ", failedShards=" + page.getFailedShards());
+            }
+            // 首页统计整个快照的精确命中数，按 _doc 排序的续页收集满一页时 ES 可返回 terminated_early
+            if (total == null) {
+                total = page.getHits().getTotalHits();
+                if (total == null || total.relation != TotalHits.Relation.EQUAL_TO
+                    || Boolean.TRUE.equals(page.isTerminatedEarly())) {
+                    throw new IllegalStateException("Inexact document ID total for " + index + ", total=" + total
+                        + ", terminatedEarly=" + page.isTerminatedEarly());
+                }
             }
             for (SearchHit hit : page.getHits()) {
                 DocumentField routing = hit.field("_routing");
                 result.put(hit.getId(), routing == null ? null : routing.getValue());
             }
-            if (result.size() == total) {
+            // 收齐首页声明的不同文档 ID 后才允许增量对账使用结果
+            if (result.size() == total.value) {
                 return result;
             }
             // 提前结束、缺少游标或重复 ID 均不能作为完整结果返回
-            if (page.getHits().getHits().length == 0 || scrollId == null) {
-                throw new IllegalStateException("Incomplete document ID count for " + index + ", expected " + total);
+            if (page.getHits().getHits().length == 0 || pageScrollId == null) {
+                throw new IllegalStateException("Incomplete document ID count for " + index + ", expected "
+                    + total.value + ", read " + result.size());
             }
-            SearchScrollRequest next = new SearchScrollRequest(scrollId).scroll(KEEP_ALIVE);
+            SearchScrollRequest next = new SearchScrollRequest(pageScrollId).scroll(KEEP_ALIVE);
             page = transport() ? connection.getTransportClient().searchScroll(next).actionGet()
                 : connection.getRestHighLevelClient().scroll(next, RequestOptions.DEFAULT);
         }

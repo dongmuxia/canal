@@ -18,9 +18,19 @@
             <directory>./src/main/bin</directory>
             <outputDirectory>bin</outputDirectory>
             <includes>
-                <include>**/*</include>
+                <include>**/*.sh</include>
             </includes>
             <fileMode>0755</fileMode>
+            <lineEnding>unix</lineEnding>
+        </fileSet>
+        <fileSet>
+            <directory>./src/main/bin</directory>
+            <outputDirectory>bin</outputDirectory>
+            <includes>
+                <include>**/*.bat</include>
+            </includes>
+            <fileMode>0755</fileMode>
+            <lineEnding>dos</lineEnding>
         </fileSet>
         <fileSet>
             <directory>./src/main/resources</directory>
